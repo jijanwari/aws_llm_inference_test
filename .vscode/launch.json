@@ -1,0 +1,79 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "inference: 対話モード（推奨：モデルを再ロードしない）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/inference.py",
+      "args": ["--interactive", "--max-new-tokens", "512"],
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "inference: コード生成（--prompt）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/inference.py",
+      "args": [
+        "--prompt", "${input:userPrompt}",
+        "--output", "output/generated.py",
+        "--max-new-tokens", "1024"
+      ],
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "inference: 既存コード修正（--file）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/inference.py",
+      "args": [
+        "--file", "input/sample.py",
+        "--output", "output/fixed_sample.py",
+        "--max-new-tokens", "1024"
+      ],
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "inference: 現在開いているファイルを修正",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/inference.py",
+      "args": [
+        "--file", "${file}",
+        "--output", "output/fixed_${fileBasename}"
+      ],
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "inference: ライブラリ内部もステップ実行（transformers等）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/inference.py",
+      "args": ["--prompt", "${input:userPrompt}", "--max-new-tokens", "64"],
+      "python": "${workspaceFolder}/.venv/bin/python",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    }
+  ],
+  "inputs": [
+    {
+      "id": "userPrompt",
+      "type": "promptString",
+      "description": "モデルへの指示を入力",
+      "default": "PythonでCSVファイルを読み込み、平均値と中央値を計算するプログラムを作ってください。"
+    }
+  ]
+}
