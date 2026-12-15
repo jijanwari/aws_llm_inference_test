@@ -7,8 +7,11 @@
 """
 
 import argparse
+import os
 import re
 from pathlib import Path
+
+os.environ["HF_HUB_OFFLINE"] = "1"
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -46,6 +49,7 @@ class CoderModel:
         # A10GはBF16対応。非対応GPUならFP16にフォールバック
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
+        # トークナイザーをロード
         print("Loading tokenizer...")
         self.tokenizer = AutoTokenizer.from_pretrained(
             str(model_path), local_files_only=True
@@ -56,6 +60,7 @@ class CoderModel:
             device_map="auto",
             low_cpu_mem_usage=True,
             local_files_only=True,
+            use_kernels=False,
         )
         try:
             # 新しいTransformers (dtype引数)
