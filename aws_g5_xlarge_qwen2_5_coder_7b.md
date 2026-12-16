@@ -153,65 +153,94 @@ ls -lh ~/my-coder/models/qwen2.5-coder-7b
 
 ## 8. 推論スクリプトの作成・配置
 
-`~/my-coder/inference.py` を作成する（以下のサンプルコードを貼り付けて保存するか、ローカルPCから `scp` で転送する）。
+`~/my-coder/inference.py` に、プロジェクトの `inference.py` を配置する。**手元の `inference.py` が正**なので、ローカルPCから `scp` で転送するのが確実。
 
 ```bash
-nano ~/my-coder/inference.py
+# ローカルPCで実行
+scp -i your-key.pem inference.py ubuntu@YOUR_EC2_PUBLIC_IP:~/my-coder/
 ```
 
-内容を貼り付けて `Ctrl+O` → Enter → `Ctrl+X` で保存。
+`scp` が使えない場合は、EC2上で `nano ~/my-coder/inference.py` を開き、以下の全文を貼り付けて `Ctrl+O` → Enter → `Ctrl+X` で保存する。
 
-### `inference.py` サンプルコード（BF16対応・生応答／コード分離出力・対話モード対応）
+### `inference.py` の全文
 
-```python
+````python
+"""Qwen2.5-Coder-7B-Instruct をローカルGPUで推論するスクリプト。
+
+使い方:
+    python inference.py --prompt "CSVの平均値と中央値を計算するプログラムを作って"
+    python inference.py --file input/sample.py --output output/fixed_sample.py
+    python inference.py --interactive      # モデルを1回だけロードして繰り返し対話
+"""
+
 import argparse
+import os
 import re
 from pathlib import Path
+
+os.environ["HF_HUB_OFFLINE"] = "1"
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-MODEL_PATH = "./models/qwen2.5-coder-7b"
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "models" / "qwen2.5-coder-7b"
 
-SYSTEM_PROMPT = """あなたは熟練したソフトウェアエンジニアです。
-Pythonを中心に、正確で読みやすく保守性の高いプログラムを作成してください。
-既存コードの修正では、既存仕様をできるだけ維持し、問題点を修正してください。"""
+SYSTEM_PROMPT = """
+あなたは熟練したソフトウェアエンジニアです。
+
+Pythonを中心に、正確で読みやすく保守性の高い
+プログラムを作成してください。
+
+既存コードの修正では、既存仕様をできるだけ維持し、
+問題点を修正してください。
+"""
+
+CODE_BLOCK_RE = re.compile(r"```[A-Za-z0-9_+-]*\n(.*?)```", re.DOTALL)
 
 
-def extract_code_block(text: str) -> str:
-    """Markdownのコードブロックがあれば中身を抽出し、なければ全文を返す。"""
-    pattern = r"```(?:python)?\s*\n(.*?)```"
-    matches = re.findall(pattern, text, flags=re.DOTALL | re.IGNORECASE)
-    if matches:
-        return "\n\n".join(m.strip() for m in matches) + "\n"
-    return text.strip() + "\n"
+def extract_code(text: str) -> str:
+    """応答からコードブロックを抜き出す。複数あれば最も長いものを返す。
+    コードブロックが無ければ、応答全体をそのまま返す。"""
+    blocks = CODE_BLOCK_RE.findall(text)
+    if not blocks:
+        return text.strip() + "\n"
+    return max(blocks, key=len).rstrip() + "\n"
 
 
 class CoderModel:
-    def __init__(self, model_path: str):
+    def __init__(self, model_path: Path):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA GPUが利用できません")
 
-        self.dtype = (
-            torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        )
+        # A10GはBF16対応。非対応GPUならFP16にフォールバック
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
 
+        # トークナイザーをロード
         print("Loading tokenizer...")
         self.tokenizer = AutoTokenizer.from_pretrained(
-            model_path,
-            local_files_only=True,
+            str(model_path), local_files_only=True
         )
 
-        print(f"Loading model (dtype={self.dtype})...")
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            dtype=self.dtype,
+        print(f"Loading model ({dtype})...")
+        common = dict(
             device_map="auto",
             low_cpu_mem_usage=True,
             local_files_only=True,
+            use_kernels=False,
         )
-        self.model.eval()
+        try:
+            # 新しいTransformers (dtype引数)
+            self.model = AutoModelForCausalLM.from_pretrained(
+                str(model_path), dtype=dtype, **common
+            )
+        except TypeError:
+            # 古いTransformers (torch_dtype引数)
+            self.model = AutoModelForCausalLM.from_pretrained(
+                str(model_path), torch_dtype=dtype, **common
+            )
 
+        self.model.eval()
         print("Model loaded.")
         print("GPU:", torch.cuda.get_device_name(0))
 
@@ -227,82 +256,114 @@ class CoderModel:
             add_generation_prompt=True,
             return_dict=True,
             return_tensors="pt",
-        )
-        inputs = inputs.to(self.model.device)
+        ).to(self.model.device)
 
         with torch.inference_mode():
             output = self.model.generate(
                 **inputs,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
                 pad_token_id=self.tokenizer.eos_token_id,
             )
 
-        generated = output[0][inputs["input_ids"].shape[-1] :]
+        generated = output[0][inputs["input_ids"].shape[-1]:]
         return self.tokenizer.decode(generated, skip_special_tokens=True)
 
 
-def save_outputs(raw_text: str, output_file: str) -> None:
-    out_path = Path(output_file)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+def build_review_prompt(source: str) -> str:
+    return f"""
+以下のPythonコードをレビューし、
+問題点を修正してください。
 
-    raw_path = out_path.with_suffix(".raw.txt")
-    raw_path.write_text(raw_text, encoding="utf-8")
+修正後のコード全体を提示してください。
+説明文は不要で、コードだけを出力してください。
 
-    code_text = extract_code_block(raw_text)
-    out_path.write_text(code_text, encoding="utf-8")
+対象コード:
 
-    print(f"保存先 (コード): {out_path}")
-    print(f"保存先 (生応答): {raw_path}")
+```python
+{source}
+```
+"""
+
+
+def save_result(result: str, output_path: Path) -> None:
+    """抽出したコードを output_path に、生の応答を同名の .raw.txt に保存する。"""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    code = extract_code(result)
+    output_path.write_text(code, encoding="utf-8")
+
+    raw_path = output_path.with_suffix(".raw.txt")
+    raw_path.write_text(result, encoding="utf-8")
+
+    print("\nコード保存先:", output_path)
+    print("生の応答    :", raw_path)
+
+
+def run_interactive(model: CoderModel, output_path: Path, max_new_tokens: int) -> None:
+    print("対話モード。終了するには空行か Ctrl+D を入力してください。")
+    while True:
+        try:
+            prompt = input("\n指示> ").strip()
+        except EOFError:
+            break
+        if not prompt:
+            break
+        result = model.predict(prompt, max_new_tokens)
+        print("\n========== 推論結果 ==========\n")
+        print(result)
+        save_result(result, output_path)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--prompt", type=str, help="モデルへの指示")
     parser.add_argument("--file", type=str, help="修正対象のPythonファイル")
-    parser.add_argument("--output", type=str, default="output/generated.py", help="出力ファイルパス")
-    parser.add_argument("--max-new-tokens", type=int, default=1024, help="最大生成トークン数")
-    parser.add_argument("--interactive", action="store_true", help="対話モードで実行")
+    parser.add_argument("--output", type=str, default="output/generated.py")
+    parser.add_argument("--max-new-tokens", type=int, default=1024)
+    parser.add_argument(
+        "--interactive", action="store_true", help="モデルを1回ロードして繰り返し対話"
+    )
     args = parser.parse_args()
 
     model = CoderModel(MODEL_PATH)
+    output_path = Path(args.output)
 
     if args.interactive:
-        print("対話モードを開始します（空行または Ctrl+D で終了）。")
-        while True:
-            try:
-                user_prompt = input("\n指示 > ").strip()
-            except EOFError:
-                break
-            if not user_prompt:
-                break
-            result = model.predict(user_prompt, max_new_tokens=args.max_new_tokens)
-            print("\n========== 推論結果 ==========\n")
-            print(result)
-            save_outputs(result, args.output)
+        run_interactive(model, output_path, args.max_new_tokens)
         return
 
     if args.file:
         source = Path(args.file).read_text(encoding="utf-8")
-        prompt = (
-            "以下のPythonコードをレビューし、問題点を修正してください。\n"
-            "修正後のコード全体を提示してください。説明文は不要で、コードだけを出力してください。\n\n"
-            f"対象コード:\n```python\n{source}\n```"
-        )
+        prompt = build_review_prompt(source)
     elif args.prompt:
         prompt = args.prompt
     else:
         prompt = input("指示を入力してください: ")
 
-    result = model.predict(prompt, max_new_tokens=args.max_new_tokens)
+    result = model.predict(prompt, args.max_new_tokens)
+
     print("\n========== 推論結果 ==========\n")
     print(result)
-    save_outputs(result, args.output)
+    save_result(result, output_path)
 
 
 if __name__ == "__main__":
     main()
-```
+````
+
+### スクリプトのポイント
+
+- **モデルパス**：`inference.py` の場所を基準に `models/qwen2.5-coder-7b` を参照する。そのため、`inference.py` は `~/my-coder/` 直下に置くこと（置き場所を変えるとモデルが見つからなくなる）。
+- **オフライン動作**：`HF_HUB_OFFLINE=1` を設定し、`local_files_only=True` でロードする。**インターネット経由での自動ダウンロードは行わない**ため、手順7でモデルを取得済みであることが前提。
+- **dtype**：BF16が使えればBF16、使えなければFP16でロードする。A10GはBF16対応。
+- **Transformersのバージョン差異**：新しい版の `dtype` 引数でロードし、`TypeError` になった場合は古い版の `torch_dtype` 引数で再試行する。また `use_kernels=False` を指定している。バージョンに起因するエラーが出る場合は、手順6の `pip install -U transformers` で更新する。
+- **生成設定**：`do_sample=False`（決定的な出力）。`temperature` / `top_p` / `top_k` は警告回避のため `None` を明示している。
+- **コード抽出**：応答内のコードブロックのうち**最も長い1つ**を `.py` に保存する。コードブロックが無ければ応答全体を保存する。複数ブロックの内容を確認したい場合は `.raw.txt` を見る。
+- **入出力パス**：`--file` と `--output` は**カレントディレクトリ基準**の相対パス。必ず `~/my-coder` で実行すること。
 
 配置の確認：
 
@@ -319,6 +380,8 @@ cd ~/my-coder
 source .venv/bin/activate
 ```
 
+> `input/` や `output/` はカレントディレクトリ基準の相対パスなので、必ず `~/my-coder` 直下で実行する。
+
 ### 9-1. コード生成
 
 ```bash
@@ -332,7 +395,7 @@ python inference.py \
 
 | ファイル | 内容 |
 |---|---|
-| `output/generated.py` | コードブロックだけを抽出したもの |
+| `output/generated.py` | 応答中の最も長いコードブロックを抽出したもの（コードブロックが無ければ応答全体） |
 | `output/generated.raw.txt` | モデルの生の応答 |
 
 ### 9-2. 既存コードの修正
@@ -347,6 +410,8 @@ python inference.py \
 
 出力ファイルとして `output/fixed_sample.py`（コード抽出済み）と `output/fixed_sample.raw.txt`（生応答）が保存される。
 
+`--file` 指定時は、ファイルの内容を埋め込んだレビュー用プロンプト（「問題点を修正し、コードだけを出力」）が自動で組み立てられる。
+
 ### 9-3. 対話モード（モデルを再ロードしない）
 
 ```bash
@@ -354,6 +419,12 @@ python inference.py --interactive
 ```
 
 指示を入力するたびに推論する。終了は空行か `Ctrl+D`。
+
+> **注意**：対話モードでは、推論のたびに**同じ出力ファイル**（既定は `output/generated.py` と `output/generated.raw.txt`）を上書き保存する。結果を残したい場合は、次の指示を入力する前にファイルを退避するか、`--output` で別名を指定して起動し直す。
+>
+> ```bash
+> python inference.py --interactive --output output/session1.py
+> ```
 
 ### 9-4. 生成コードの構文チェック
 
@@ -372,7 +443,7 @@ python -m py_compile output/generated.py && echo "構文OK"
 - [ ] Python 3.11 仮想環境（`.venv`）を構築できる
 - [ ] PyTorch から CUDA および BF16 を利用できる
 - [ ] Hugging Face モデル（`qwen2.5-coder-7b`）をダウンロードできる
-- [ ] Python からモデルをロードできる
+- [ ] `inference.py` を `~/my-coder/` 直下に配置し、Python からモデルをロードできる
 - [ ] コード生成および既存コードの修正を実行できる
 - [ ] 推論結果がファイル（`.py` / `.raw.txt`）に保存され、構文チェックが通る
 
@@ -442,12 +513,22 @@ ls -lh ~/my-coder/models/qwen2.5-coder-7b
 
 `config.json` と `*.safetensors` が存在するか確認する。途中で切れていたら、手順7のコマンドをもう一度実行すると続きからダウンロードされる。
 
+`inference.py` は `HF_HUB_OFFLINE=1` かつ `local_files_only=True` で動作するため、ファイルが欠けているとネットワークから補完されずにエラーになる。また、モデルは `inference.py` と同じ階層の `models/qwen2.5-coder-7b` に置く必要がある。
+
 ### `hf: command not found`
 
 仮想環境が有効か確認する（`source .venv/bin/activate`）。それでも出る場合は、次を試す。
 
 ```bash
 pip install -U huggingface_hub
+```
+
+### `TypeError` や `use_kernels` 関連のエラー
+
+Transformersのバージョンが想定と合っていない可能性がある。更新して再実行する。
+
+```bash
+pip install -U transformers accelerate
 ```
 
 ### 生成結果が途中で切れる
