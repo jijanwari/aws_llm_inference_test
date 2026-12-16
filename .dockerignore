@@ -1,0 +1,6 @@
+models/
+input/
+output/
+.venv/
+__pycache__/
+*.raw.txt
